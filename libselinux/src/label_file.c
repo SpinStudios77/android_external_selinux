@@ -1084,6 +1084,13 @@ static struct spec **lookup_all(struct selabel_handle *rec,
                 //a miss for "/abc".
 		if ((partial || stem_matches) &&
 				(!mode || !spec->mode || mode == spec->mode)) {
+			/*
+			 * Most specifications are for other paths. Comparing the
+			 * text they begin with tells so much faster than the
+			 * regular expression, which needs no compiling then.
+			 */
+			if (!partial && !spec_may_match(spec, key))
+				continue;
 			if (compile_regex(spec, NULL) < 0)
 				goto finish;
 			rc = regex_match(spec->regex, key, partial);

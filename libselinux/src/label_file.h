@@ -56,6 +56,10 @@ struct spec {
 	char hasMetaChars;	/* regular expression has meta-chars */
 	char from_mmap;		/* this spec is from an mmap of the data */
 	size_t prefix_len;      /* length of fixed path prefix */
+	/* plain text at the beginning of regex_str, see spec_find_text() */
+	size_t text_len;	/* its length, 0: unknown */
+	size_t group_len;	/* length of a choice behind it, with parentheses */
+	size_t tail_len;	/* length of the text behind the choice */
 };
 
 /* A regular expression stem */
@@ -236,6 +240,177 @@ static inline int sort_specs(struct saved_data *data)
 
 /* Return the length of the text that can be considered the stem, returns 0
  * if there is no identifiable stem */
+/**
+ * regex_one_way() - can the beginning of a regular expression be taken literally?
+ * @regex: the expression
+ *
+ * Return: false if it has alternatives that aren't in parentheses ("/a|/b"), or
+ * something like "\d" or "\1", which isn't worth the trouble
+ */
+static inline bool regex_one_way(const char *regex)
+{
+	const char *c;
+	int depth = 0;
+
+	for (c = regex; *c; c++) {
+		switch (*c) {
+		case '\\':
+			c++;
+			if (!*c || (*c >= '0' && *c <= '9') ||
+			    (*c >= 'A' && *c <= 'Z') ||
+			    (*c >= 'a' && *c <= 'z'))
+				return false;
+			break;
+		case '[':
+			/* a "]" at the beginning is a member of the set */
+			if (c[1] == '^')
+				c++;
+			if (c[1] == ']')
+				c++;
+			while (c[1] && c[1] != ']')
+				c += c[1] == '\\' && c[2] ? 2 : 1;
+			break;
+		case '(':
+			depth++;
+			break;
+		case ')':
+			depth--;
+			break;
+		case '|':
+			if (depth <= 0)
+				return false;
+			break;
+		}
+	}
+	return true;
+}
+
+/**
+ * regex_text_len() - length of the plain text at some place of a regular expression
+ * @regex: the place, in an expression that regex_one_way() accepts
+ *
+ * An escaped character like "\." is plain and counts with its backslash. One that
+ * is followed by "?", "*", "+" or "{" isn't part of the text.
+ *
+ * Return: number of characters of @regex
+ */
+static inline size_t regex_text_len(const char *regex)
+{
+	const char *c = regex, *last = regex;
+
+	for (;;) {
+		switch (*c) {
+		case '\0':
+		case '.':
+		case '^':
+		case '$':
+		case '[':
+		case '(':
+		case ')':
+		case '|':
+			return c - regex;
+		case '?':
+		case '*':
+		case '+':
+		case '{':
+			return last - regex;
+		case '\\':
+			last = c;
+			c += 2;
+			break;
+		default:
+			last = c++;
+			break;
+		}
+	}
+}
+
+/**
+ * spec_find_text() - find the plain text that every match of a specification starts with
+ * @spec: the specification, its text_len, group_len and tail_len are set
+ *
+ * That is some text, which may be followed by a choice between texts and then by
+ * more text, like in "/(vendor|system/vendor)/bin/sh".
+ */
+static inline void spec_find_text(struct spec *spec)
+{
+	const char *group, *c;
+
+	spec->text_len = spec->group_len = spec->tail_len = 0;
+	if (!regex_one_way(spec->regex_str))
+		return;
+	spec->text_len = regex_text_len(spec->regex_str);
+	group = spec->regex_str + spec->text_len;
+	if (*group != '(')
+		return;
+	c = group;
+	do {
+		c++;
+		c += regex_text_len(c);
+	} while (*c == '|');
+	/* something else than text in it, or the choice is optional or repeated */
+	if (*c != ')' || c[1] == '?' || c[1] == '*' || c[1] == '+' ||
+	    c[1] == '{')
+		return;
+	spec->group_len = c + 1 - group;
+	spec->tail_len = regex_text_len(c + 1);
+}
+
+/**
+ * text_matches() - compare plain text of a regular expression with a path
+ * @text: the text, with backslashes
+ * @end: its end
+ * @key: the path, is moved behind the text
+ *
+ * Return: true if the path goes on with the text
+ */
+static inline bool text_matches(const char *text, const char *end,
+				const char **key)
+{
+	const char *k = *key;
+
+	while (text < end) {
+		if (*text == '\\')
+			text++;
+		if (*text++ != *k++)
+			return false;
+	}
+	*key = k;
+	return true;
+}
+
+/**
+ * spec_may_match() - compare a path with the plain text a specification starts with
+ * @spec: the specification
+ * @key: the path
+ *
+ * Return: false if the regular expression can't match the path
+ */
+static inline bool spec_may_match(const struct spec *spec, const char *key)
+{
+	const char *c = spec->regex_str + spec->text_len;
+	const char *tail = c + spec->group_len;
+	const char *end;
+
+	if (!text_matches(spec->regex_str, c, &key))
+		return false;
+	if (!spec->group_len)
+		return true;
+	do {
+		const char *k = key;
+
+		c++;
+		for (end = c; *end != '|' && *end != ')'; end++)
+			if (*end == '\\')
+				end++;
+		if (text_matches(c, end, &k) &&
+		    text_matches(tail, tail + spec->tail_len, &k))
+			return true;
+		c = end;
+	} while (*c == '|');
+	return false;
+}
+
 static inline int get_stem_from_spec(const char *const buf)
 {
 	const char *tmp = strchr(buf + 1, '/');
@@ -528,6 +703,7 @@ static inline int process_line(struct selabel_handle *rec,
 	/* Determine if specification has
 	 * any meta characters in the RE */
 	spec_hasMetaChars(&spec_arr[nspec]);
+	spec_find_text(&spec_arr[nspec]);
 
 	if (strcmp(context, "<<none>>") && rec->validating)
 		return compat_validate(rec, &spec_arr[nspec].lr, path, lineno);
